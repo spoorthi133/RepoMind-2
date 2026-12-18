@@ -107,10 +107,16 @@ def build_index(repo: str, code: dict[str, str], other: dict[str, str]) -> RepoI
     analysis = build_graph(repo, code, [])
     chunks: list[Chunk] = []
     for path, src in code.items():
-        chunks += chunk_code(path, src, analysis.symbols)
+        try:
+            chunks += chunk_code(path, src, analysis.symbols)
+        except Exception:
+            continue  
     for path, src in other.items():
         ext = PurePosixPath(path).suffix.lower()
-        chunks += chunk_markdown(path, src) if ext in DOC_EXT else chunk_code(path, src, [])
+        try:
+            chunks += chunk_markdown(path, src) if ext in DOC_EXT else chunk_code(path, src, [])
+        except Exception:
+            continue
     idx = RepoIndex(repo, list({c.id: c for c in chunks}.values()), analysis)
     idx.sources = {**other, **code}
     return idx

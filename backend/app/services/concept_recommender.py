@@ -1,8 +1,11 @@
 """Finds repositories similar to the user's project in CONCEPT (not language): LLM plan -> many concept queries
 -> candidate pool -> README-grounded LLM re-ranking. Falls back to keyword matching if no LLM is available."""
+import asyncio
 import json
+import logging
 import math
 import re
+import time
 from datetime import datetime, timezone
 from app.github.client import GitHubClient, GitHubError
 from app.llm.base import LLM, LLMError
@@ -12,6 +15,7 @@ from app.services import recommender
 from app.services.requirements import LANGS
 from app.services.roadmap_service import parse_json
 
+log = logging.getLogger("repomind.recommend")
 FILTER = "archived:false fork:false stars:>=10"
 MIN_CONCEPT = 5
 PLAN_SYSTEM = """You turn a project idea into a plan for finding GitHub repositories that are similar in CONCEPT.
@@ -37,9 +41,21 @@ def _lst(d: dict, key: str, n: int = 8) -> list[str]:
     return [str(x).strip() for x in v if str(x).strip()][:n] if isinstance(v, list) else []
 
 
+def _say(progress, msg: str) -> None:
+    if progress:
+        progress(msg)
+
+
+async def _ask(llm: LLM, system: str, content: str, secs: float) -> str:
+    try:
+        return await asyncio.wait_for(llm.generate(system, [{"role": "user", "content": content}]), timeout=secs)
+    except asyncio.TimeoutError:
+        raise LLMError(504, f"The LLM took longer than {int(secs)}s.")
+
+
 async def understand(llm: LLM, p: ProjectInput) -> dict:
     msg = f"Project idea: {p.description}" + (f"\nPreferred language (a soft preference only): {p.language}" if p.language else "")
-    d = parse_json(await llm.generate(PLAN_SYSTEM, [{"role": "user", "content": msg}]))
+    d = parse_json(await _ask(llm, PLAN_SYSTEM, msg, 40))
     plan = {"objective": str(d.get("objective") or p.description)[:300], "concepts": _lst(d, "concepts"),
             "features": _lst(d, "features"), "technologies": _lst(d, "technologies"),
             "queries": [_strip_lang(q) for q in _lst(d, "search_queries")],
@@ -49,17 +65,27 @@ async def understand(llm: LLM, p: ProjectInput) -> dict:
     return plan
 
 
-async def collect(gh: GitHubClient, plan: dict) -> dict[str, dict]:
+async def collect(gh: GitHubClient, plan: dict, progress=None) -> dict[str, dict]:
+    queries = [f"{q} {FILTER}" for q in plan["queries"][:6]] + [f"topic:{t} {FILTER}" for t in plan["topics"][:2]]
+    sem = asyncio.Semaphore(4)
+
+    async def one(q: str):
+        async with sem:
+            res = await gh.search_repos(q, per_page=10, sort=None)  # best-match ranking, no language filter
+            _say(progress, f'Searched GitHub: "{q.replace(" " + FILTER, "")}" -> {len(res)} repos')
+            return res
+
+    results = await asyncio.gather(*(one(q) for q in queries), return_exceptions=True)
     pool: dict[str, dict] = {}
-    for q in [f"{q} {FILTER}" for q in plan["queries"]] + [f"topic:{t} {FILTER}" for t in plan["topics"]]:
-        try:
-            items = await gh.search_repos(q, per_page=10, sort=None)  # best-match ranking, no language filter
-        except GitHubError:
-            if pool:
-                break  # keep what we have if we hit a search rate limit
-            raise
-        for r in items:
+    for res in results:
+        if isinstance(res, Exception):
+            continue
+        for r in res:
             pool.setdefault(r["full_name"], {"repo": r, "hits": 0})["hits"] += 1
+    if not pool:
+        errs = [r for r in results if isinstance(r, Exception)]
+        if errs:
+            raise errs[0]  # every search failed: surface the real reason (e.g. rate limit)
     return pool
 
 
@@ -83,16 +109,20 @@ def _fallback_note(llm_note: str) -> list[str]:
     return [f"{llm_note} Used plain keyword matching instead, so results may be less relevant. Language is not used as a filter."]
 
 
-async def recommend(gh: GitHubClient, p: ProjectInput, req: Requirements, llm: LLM | None, limit: int = 5) -> RecommendResponse:
+async def recommend(gh: GitHubClient, p: ProjectInput, req: Requirements, llm: LLM | None, limit: int = 5, progress=None) -> RecommendResponse:
     plan, notes = None, []
     if llm is not None:
+        _say(progress, "Understanding your idea with AI (concepts, features, search queries)...")
         try:
             plan = await understand(llm, p)
+            _say(progress, f"Plan ready: {len(plan['concepts'])} core concepts, {len(plan['queries'])} search queries")
         except (LLMError, ValueError) as e:
             notes = _fallback_note(f"AI planning failed ({getattr(e, 'message', e)}).")
+            _say(progress, "AI planning failed, falling back to keyword search")
     else:
         notes = _fallback_note("No LLM is configured.")
     if plan is None:
+        _say(progress, "Searching GitHub with keyword matching...")
         recs = await recommender.recommend(gh, req.model_copy(update={"language": None}), limit)
         msg = None if recs else "No sufficiently relevant repositories found. Try describing the idea with more detail."
         return RecommendResponse(requirements=req, recommendations=recs, message=msg, notes=notes)
@@ -100,26 +130,45 @@ async def recommend(gh: GitHubClient, p: ProjectInput, req: Requirements, llm: L
     shown = Requirements(objective=plan["objective"], keywords=(plan["concepts"] + plan["technologies"])[:8],
                          technologies=plan["technologies"], language=p.language or req.language,
                          modules=plan["features"] or req.modules, constraints=req.constraints)
-    pool = await collect(gh, plan)
+    t0 = time.time()
+    _say(progress, f"Searching GitHub with {len(plan['queries'][:6]) + len(plan['topics'][:2])} concept queries in parallel (language is not a filter)...")
+    pool = await collect(gh, plan, progress)
+    _say(progress, f"Found {len(pool)} unique candidate repositories; shortlisting the best 10")
+    log.info("search: %d candidates in %.1fs", len(pool), time.time() - t0)
     tokens = set(tokenize(" ".join(plan["queries"] + plan["concepts"] + plan["technologies"]))) - STOP
-    top = sorted(pool.values(), key=lambda e: -_pre_score(e, tokens))[:14]
-    cands = []
-    for i, e in enumerate(top):
-        o, n = e["repo"]["full_name"].split("/")
-        cands.append({**e, "id": i, "readme": _excerpt(await gh.get_readme(o, n))})
+    top = sorted(pool.values(), key=lambda e: -_pre_score(e, tokens))[:10]
+    sem = asyncio.Semaphore(8)
+
+    async def readme(e):
+        async with sem:
+            try:
+                text = _excerpt(await gh.get_readme(*e["repo"]["full_name"].split("/")))
+            except Exception:
+                text = ""
+            _say(progress, f"Read README of {e['repo']['full_name']}")
+            return text
+
+    t1 = time.time()
+    texts = await asyncio.gather(*(readme(e) for e in top))
+    cands = [{**e, "id": i, "readme": t} for i, (e, t) in enumerate(zip(top, texts))]
+    log.info("readmes: %d in %.1fs", len(cands), time.time() - t1)
     payload = [{"id": c["id"], "name": c["repo"]["full_name"], "description": c["repo"].get("description"),
                 "language": c["repo"].get("language"), "topics": c["repo"].get("topics", []),
                 "stars": c["repo"].get("stargazers_count", 0), "readme_excerpt": c["readme"]} for c in cands]
     judged = {}
     try:
-        raw = await llm.generate(RANK_SYSTEM, [{"role": "user", "content":
+        t2 = time.time()
+        _say(progress, f"Asking AI to judge how similar each of {len(cands)} repos is to your idea (the slowest step)...")
+        raw = await _ask(llm, RANK_SYSTEM,
             f"Project idea: {p.description}\nObjective: {plan['objective']}\nCore concepts: {', '.join(plan['concepts'])}\n\n"
-            f"CANDIDATES (JSON):\n{json.dumps(payload)}"}])
+            f"CANDIDATES (JSON):\n{json.dumps(payload)}", 60)
+        log.info("rerank: %.1fs", time.time() - t2)
         for r in parse_json(raw).get("results", []):
             if isinstance(r, dict) and isinstance(r.get("id"), int):
                 judged[r["id"]] = r
     except (LLMError, ValueError) as e:
         notes.append(f"AI re-ranking failed ({getattr(e, 'message', e)}); ranked by keyword overlap instead.")
+        _say(progress, "AI judging failed, ranking by keyword overlap instead")
     recs = []
     for c in cands:
         r = c["repo"]
@@ -144,6 +193,7 @@ async def recommend(gh: GitHubClient, p: ProjectInput, req: Requirements, llm: L
             relevance=round((score if score is not None else _pre_score(c, tokens) * 10) / 10, 2), matched_keywords=[k for k in plan["concepts"] if k.lower() in (c["readme"] + (r.get("description") or "")).lower()],
             why_it_helps=why, limitations=lim, concept_score=score, reusable=_lst(j or {}, "reusable", 4), missing=_lst(j or {}, "missing", 4))))
     recs = [x for _, x in sorted(recs, key=lambda t: -t[0])][:limit]
+    _say(progress, f"Done: {len(recs)} matching repositor{'y' if len(recs) == 1 else 'ies'}")
     msg = None
     if not recs:
         msg = "I couldn't find repositories whose concept closely matches your idea. Try describing what it does in different words."

@@ -25,11 +25,16 @@ export default function Diagrams({ repoUrl }) {
   useEffect(() => {
     if (!res?.mermaid || !box.current) return;
     box.current.innerHTML = "";
+    mermaid.initialize({
+      startOnLoad: false,
+      securityLevel: "strict",
+      theme: document.documentElement.classList.contains("dark") ? "dark" : "default",
+    });
     mermaid.render("d" + Date.now(), res.mermaid)
       .then(({ svg }) => { box.current.innerHTML = svg; })
       .catch((e) => setError("Mermaid could not draw this diagram: " + (e.message || e)));
   }, [res]);
-
+  
   return (
     <div className="space-y-4">
       <Card>

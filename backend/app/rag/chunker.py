@@ -65,6 +65,8 @@ def chunk_code(path: str, source: str, symbols: list) -> list[Chunk]:
 
 
 def chunk_markdown(path: str, text: str) -> list[Chunk]:
+    if not text.strip():
+        return []  
     lines = text.splitlines()
     heads = [i + 1 for i, l in enumerate(lines) if re.match(r"#{1,4}\s", l)]
     bounds = ([1] if not heads or heads[0] > 1 else []) + heads + [len(lines) + 1]
